@@ -4772,7 +4772,7 @@ addEventListener('resize', resize);
 })();
 applyQuality();
 
-const perf = { acc: 0, n: 0, since: 0, fps: 0, ms: 0, lowStreak: 0, highStreak: 0, show: !params0.has('nofps') };   // on for everyone at the stand; ?nofps hides it, F toggles
+const perf = { acc: 0, n: 0, since: 0, fps: 0, ms: 0, lowStreak: 0, highStreak: 0, show: false };   // hidden at the stand; F or the staff menu show it
 function trackPerf(rawMs, now) {
   if (document.visibilityState !== 'visible' || rawMs > 250 || !bootReadyAt) return;
   perf.acc += rawMs; perf.n++;
