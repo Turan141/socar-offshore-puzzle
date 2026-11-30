@@ -970,13 +970,19 @@ const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- renderer / scene (direct native MSAA + selective IBL for 60–120+ FPS)
 const canvas = $('c');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance', alpha: false, stencil: false });
+// ?tv: big-screen mode for weak integrated GPUs on 4K TVs. The scene renders into an MSAA target at a fraction of the
+// physical resolution; a bicubic + clamped-sharpen pass then writes every native pixel (no blurry browser stretch).
+// ?rs=0.5..1 fixes the render scale, ?simres=3840x2160 renders a 4K workload in any window (perf tests on a dev PC),
+// ?shadow=basic keeps hard shadows, ?sharp=0..1 sets the sharpening, ?gpu=low asks for the integrated GPU.
+const TVP = new URLSearchParams(location.search);
+const TV = TVP.has('tv');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !TV, powerPreference: TVP.get('gpu') === 'low' ? 'low-power' : 'high-performance', alpha: false, stencil: false });
 renderer.shadowMap.enabled = true;
 renderer.info.autoReset = false;
 renderer.shadowMap.autoUpdate = false;
 let shadowFrames = 2;
 const dirtyShadows = (n = 2) => { shadowFrames = Math.max(shadowFrames, n); };
-renderer.shadowMap.type = THREE.BasicShadowMap;
+renderer.shadowMap.type = TV && TVP.get('shadow') !== 'basic' ? THREE.PCFShadowMap : THREE.BasicShadowMap;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.06;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -989,6 +995,72 @@ const gpuLabel = (() => {
     return (m ? m[1] : String(raw || 'WebGL')).replace(/\(TM\)|\(R\)/gi, '').replace(/\s+/g, ' ').trim().slice(0, 28);
   } catch { return 'WebGL'; }
 })();
+const ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+const tv = TV ? (() => {
+  const sim = (TVP.get('simres') || '').match(/^(\d+)x(\d+)$/);
+  const rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4, depthBuffer: true });
+  rt.texture.minFilter = rt.texture.magFilter = THREE.LinearFilter; rt.texture.generateMipmaps = false;
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { tSrc: { value: rt.texture }, uSrcSize: { value: new THREE.Vector2(4, 4) }, uSharp: { value: Math.min(1, Math.max(0, +(TVP.get('sharp') ?? 0.4))) } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `
+      uniform sampler2D tSrc; uniform vec2 uSrcSize; uniform float uSharp; varying vec2 vUv;
+      vec3 tap(vec2 p) { return texture2D(tSrc, p).rgb; }
+      void main() {
+        vec2 px = vUv * uSrcSize - 0.5, f = fract(px), tc = floor(px) + 0.5, inv = 1.0 / uSrcSize;
+        // Catmull-Rom, 9 taps folded into 5 bilinear ones
+        vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+        vec2 w12 = w1 + w2, t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+        vec3 c = tap(vec2(t12.x, t0.y)) * (w12.x * w0.y) + tap(vec2(t0.x, t12.y)) * (w0.x * w12.y) + tap(t12) * (w12.x * w12.y)
+               + tap(vec2(t3.x, t12.y)) * (w3.x * w12.y) + tap(vec2(t12.x, t3.y)) * (w12.x * w3.y);
+        c /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+        // sharpen against bilinear, clamped to the 4 nearest texels: no halos, no ringing
+        ivec2 i = ivec2(floor(px)), mx = ivec2(uSrcSize) - 1;
+        vec3 a = texelFetch(tSrc, clamp(i, ivec2(0), mx), 0).rgb, b = texelFetch(tSrc, clamp(i + ivec2(1, 0), ivec2(0), mx), 0).rgb;
+        vec3 d = texelFetch(tSrc, clamp(i + ivec2(0, 1), ivec2(0), mx), 0).rgb, e = texelFetch(tSrc, clamp(i + ivec2(1, 1), ivec2(0), mx), 0).rgb;
+        vec3 bl = mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
+        c = clamp(c + uSharp * (c - bl), min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+        gl_FragColor = vec4(c, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    depthTest: false, depthWrite: false,
+  });
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat); quad.frustumCulled = false;
+  const qScene = new THREE.Scene(); qScene.add(quad);
+  const rs = +TVP.get('rs');
+  return { rt, mat, qScene, qCam: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1), sim: sim ? [+sim[1], +sim[2]] : null,
+    scale: rs ? Math.min(1, Math.max(0.5, rs)) : 0.8, fixed: !!rs, ceil: 1, nw: 0, nh: 0, rw: 0, rh: 0 };
+})() : null;
+// Physical canvas = native pixels (or ?simres); the scene target = native x scale.
+function tvSize() {
+  const nw = tv.sim ? tv.sim[0] : Math.round(innerWidth * devicePixelRatio), nh = tv.sim ? tv.sim[1] : Math.round(innerHeight * devicePixelRatio);
+  if (nw !== tv.nw || nh !== tv.nh) { renderer.setPixelRatio(1); renderer.setSize(nw, nh, false); tv.nw = nw; tv.nh = nh; }
+  const rw = Math.max(2, Math.round(nw * tv.scale)), rh = Math.max(2, Math.round(nh * tv.scale));
+  if (rw !== tv.rw || rh !== tv.rh) { tv.rt.setSize(rw, rh); tv.mat.uniforms.uSrcSize.value.set(rw, rh); tv.rw = rw; tv.rh = rh; }
+}
+if (tv) window.__tv = { tv, setScale(s) { tv.fixed = true; tv.scale = s; tvSize(); }, setSharp(v) { tv.mat.uniforms.uSharp.value = v; } };   // console / screenshot tests
+// GPU time per frame (EXT_disjoint_timer_query_webgl2), shown in the FPS overlay when the browser exposes it.
+const gpuT = (() => {
+  const gl = renderer.getContext(), ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+  return ext ? { gl, ext, q: [], cur: null, acc: 0, n: 0 } : null;
+})();
+function gpuBegin() {
+  if (!gpuT || gpuT.cur || gpuT.q.length >= 4) return;
+  gpuT.cur = gpuT.gl.createQuery(); gpuT.gl.beginQuery(gpuT.ext.TIME_ELAPSED_EXT, gpuT.cur);
+}
+function gpuEnd() {
+  if (!gpuT) return;
+  const { gl, ext } = gpuT;
+  if (gpuT.cur) { gl.endQuery(ext.TIME_ELAPSED_EXT); gpuT.q.push(gpuT.cur); gpuT.cur = null; }
+  const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+  while (gpuT.q.length && gl.getQueryParameter(gpuT.q[0], gl.QUERY_RESULT_AVAILABLE)) {
+    const q = gpuT.q.shift();
+    if (!disjoint) { gpuT.acc += gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; gpuT.n++; }
+    gl.deleteQuery(q);
+  }
+}
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x182b38);
 scene.fog = new THREE.Fog(0x182b38, 28, 86);
@@ -1387,6 +1459,7 @@ const GND_TEX = (() => {
   const t = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+  t.anisotropy = ANISO;   // the ground is seen at a grazing angle: keeps the detail sharp toward the horizon
   t.needsUpdate = true;
   return t;
 })();
@@ -1442,6 +1515,7 @@ function optimizeMaterial(mt, hasVC = false) {
     out.name = mt.name;
     out.vertexColors = wantVC;
   }
+  if (out.map && out.map.anisotropy < ANISO) { out.map.anisotropy = ANISO; out.map.needsUpdate = true; }
   const ik = mt.userData.indKind || indKindForName(mt.name);
   if (ik) applyIndustrialPBR(out, ik);
   else if (GROUND_DETAIL[mt.name]) applyGroundDetail(out, GROUND_DETAIL[mt.name]);
@@ -4543,7 +4617,7 @@ function renderStaff() {
     <div class="meta">${$('info').textContent} · ${gpuLabel} · q${qLevel} · ${KIT ? 'GLB v2' : 'prim'}</div>
     <button data-a="new">${t.staffNew}</button>
     <div class="row"><button data-a="fps">${t.staffFps}: ${perf.show ? t.staffOn : t.staffOff}</button>
-      <button data-a="q">${t.staffQual}: ${qLocked ? 'q' + qLevel : t.staffAuto + ' (q' + qLevel + ')'}</button></div>
+      <button data-a="q">${t.staffQual}: ${tv ? (tv.fixed ? 'tv ' : t.staffAuto + ' tv ') + Math.round(tv.scale * 100) + '%' : qLocked ? 'q' + qLevel : t.staffAuto + ' (q' + qLevel + ')'}</button></div>
     <div class="row"><button data-a="kit">${t.staffModels}: ${kitV1 ? t.staffSimple : t.staffDet}</button>
       <button data-a="full">${t.staffFull}</button></div>
     <button data-a="calib">${t.staffCalib} · ${padCal ? t.staffPadCal : t.staffPadStd}</button>
@@ -4559,8 +4633,14 @@ $('staff').addEventListener('click', e => {
   if (a === 'new') { clearTimeout(staffIdleT); $('staff').classList.remove('show'); newRound({ advanceScene: true }); return; }
   if (a === 'fps') { perf.show = !perf.show; $('fps').style.display = perf.show ? 'block' : 'none'; }
   if (a === 'q') {
-    if (!qLocked) { qLocked = true; qLevel = 0; } else if (qLevel < QUALITY.length - 1) qLevel++; else { qLocked = false; qLevel = 0; }
-    applyQuality();
+    if (tv) {   // cycle fixed render scales, then back to auto
+      const S = [1, 0.85, 0.7, 0.55], i = tv.fixed ? S.indexOf(tv.scale) : -1;
+      if (i < S.length - 1) { tv.fixed = true; tv.scale = S[i + 1]; } else { tv.fixed = false; tv.ceil = 1; }
+      qLocked = tv.fixed; tvSize();
+    } else {
+      if (!qLocked) { qLocked = true; qLevel = 0; } else if (qLevel < QUALITY.length - 1) qLevel++; else { qLocked = false; qLevel = 0; }
+      applyQuality();
+    }
   }
   if (a === 'kit') { const u = new URL(location.href); if (u.searchParams.get('kit') === 'v1') u.searchParams.delete('kit'); else u.searchParams.set('kit', 'v1'); location.href = u.href; return; }
   if (a === 'full') toggleFull();
@@ -4728,10 +4808,10 @@ function applyCamViewOffset(dt = null) {
   return true;
 }
 function applyQuality() {
-  const q = QUALITY[qLevel];
-  sun.castShadow = q.shadows;
-  if (sun.shadow.mapSize.x !== q.shadowSize) {
-    sun.shadow.mapSize.set(q.shadowSize, q.shadowSize);
+  const q = QUALITY[qLevel], ss = tv ? 2048 : q.shadowSize;   // tv: shadows redraw only when dirty, so they stay full size
+  sun.castShadow = tv ? true : q.shadows;
+  if (sun.shadow.mapSize.x !== ss) {
+    sun.shadow.mapSize.set(ss, ss);
     if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
   }
   dirtyShadows();
@@ -4739,9 +4819,12 @@ function applyQuality() {
 }
 function resize() {
   const w = innerWidth, h = innerHeight, q = QUALITY[qLevel];
-  const pr = Math.max(1.0, Math.min(devicePixelRatio, q.prCap, Math.sqrt(q.maxPixels / (w * h))));
-  renderer.setPixelRatio(pr);
-  renderer.setSize(w, h, false);
+  if (tv) tvSize();
+  else {
+    const pr = Math.max(1.0, Math.min(devicePixelRatio, q.prCap, Math.sqrt(q.maxPixels / (w * h))));
+    renderer.setPixelRatio(pr);
+    renderer.setSize(w, h, false);
+  }
   camera.aspect = w / h;
   lastCamOffset = -1;
   applyCamViewOffset();
@@ -4772,13 +4855,14 @@ addEventListener('resize', resize);
 })();
 applyQuality();
 
-const perf = { acc: 0, n: 0, since: 0, fps: 0, ms: 0, lowStreak: 0, highStreak: 0, show: false };   // hidden at the stand; F or the staff menu show it
+const perf = { acc: 0, n: 0, since: 0, fps: 0, ms: 0, lowStreak: 0, highStreak: 0, show: false };   // hidden by default; F2 (or the staff menu) toggles it
 function trackPerf(rawMs, now) {
   if (document.visibilityState !== 'visible' || rawMs > 250 || !bootReadyAt) return;
   perf.acc += rawMs; perf.n++;
   if (now - perf.since < 2500) return;
   perf.ms = perf.acc / perf.n; perf.fps = 1000 / perf.ms;
-  if (now - bootReadyAt > 5000 && !params0.has('q') && !qLocked) {
+  if (tv) { if (now - bootReadyAt > 5000 && !tv.fixed) tvAdapt(); }
+  else if (now - bootReadyAt > 5000 && !params0.has('q') && !qLocked) {
     // Step down below 50 fps (40-56 fps used to be a dead zone that never adapted and stayed choppy). Never step
     // back up to a level that already failed: every switch reallocates buffers, and ping-pong caused hitches.
     if (perf.fps < 50) {
@@ -4793,13 +4877,31 @@ function trackPerf(rawMs, now) {
   }
   if (perf.show) {
     const el = $('fps'); el.style.display = 'block';
-    el.textContent = `${perf.fps.toFixed(0)} fps · ${perf.ms.toFixed(1)} ms · q${qLevel} · ${renderer.info.render.calls} calls · ${(renderer.info.render.triangles / 1000).toFixed(1)}k tris · ${gpuLabel} · pr ${renderer.getPixelRatio().toFixed(2)}`;
+    const gms = gpuT && gpuT.n ? ` · gpu ${(gpuT.acc / gpuT.n).toFixed(1)} ms` : '';
+    const res = tv ? `tv ${tv.rw}×${tv.rh} → ${tv.nw}×${tv.nh}${tv.fixed ? ' fixed' : ''}` : `q${qLevel} · pr ${renderer.getPixelRatio().toFixed(2)} · ${canvas.width}×${canvas.height}`;
+    el.textContent = `${perf.fps.toFixed(0)} fps · ${perf.ms.toFixed(1)} ms${gms} · ${res} · dpr ${devicePixelRatio} · ${renderer.info.render.calls} calls · ${(renderer.info.render.triangles / 1000).toFixed(1)}k tris · ${gpuLabel}`;
   }
+  if (gpuT) { gpuT.acc = 0; gpuT.n = 0; }
   perf.acc = 0; perf.n = 0; perf.since = now;
+}
+// tv: keep >= 30 fps at the largest render scale that holds it. Cost ~ scale², so the step is sqrt(fps ratio).
+// A scale that failed becomes the ceiling (no ping-pong: every change reallocates the target).
+function tvAdapt() {
+  const f = perf.fps;
+  let s = tv.scale;
+  if (f < 28.5) {   // margin under 30: a vsync-locked 30 fps measures 29.x and must not trigger a drop
+    perf.lowStreak++; perf.highStreak = 0;
+    if (perf.lowStreak >= 2) { tv.ceil = Math.max(0.5, Math.min(tv.ceil, s - 0.05)); s = s * Math.max(0.8, Math.sqrt(f / 34)); perf.lowStreak = 0; }
+  } else if (f > 42) {
+    perf.highStreak++; perf.lowStreak = 0;
+    if (perf.highStreak >= 3) { s = Math.min(tv.ceil, s * Math.min(1.12, Math.sqrt(f / 38))); perf.highStreak = 0; }
+  } else { perf.lowStreak = 0; perf.highStreak = 0; }
+  s = Math.min(1, Math.max(0.5, Math.round(s * 20) / 20));
+  if (Math.abs(s - tv.scale) >= 0.049) { tv.scale = s; tvSize(); }
 }
 addEventListener('keydown', e => {
   if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-  if (e.code === 'KeyF') { perf.show = !perf.show; $('fps').style.display = perf.show ? 'block' : 'none'; }
+  if (e.code === 'F2') { e.preventDefault(); perf.show = !perf.show; $('fps').style.display = perf.show ? 'block' : 'none'; }
 });
 
 let last = performance.now(), T = 0, steamAccum = 0, orbitHold = null;   // orbitHold: debug camera freeze (screenshots)
@@ -4909,8 +5011,12 @@ function loop(now) {
     }
   }
   if (shadowFrames > 0) { renderer.shadowMap.needsUpdate = true; shadowFrames--; }
+  if (perf.show) gpuBegin();
+  if (tv) renderer.setRenderTarget(tv.rt);
   renderer.render(scene, camera);
   if (updateDock(dt)) { renderer.autoClear = false; renderer.render(dock.bg, dock.cam); renderer.clearDepth(); renderer.render(dock.scene, dock.cam); renderer.autoClear = true; }
+  if (tv) { renderer.setRenderTarget(null); renderer.render(tv.qScene, tv.qCam); }
+  gpuEnd();
   trackPerf(rawMs, now);
   requestAnimationFrame(loop);
 }
